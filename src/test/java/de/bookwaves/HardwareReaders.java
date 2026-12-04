@@ -46,6 +46,17 @@ final class HardwareReaders {
         return managed;
     }
 
+    /** A notification-mode lab reader, managed or unmanaged. */
+    static ReaderConfig notificationReader() throws Exception {
+        List<ReaderConfig> readers = configuration().getReaders();
+        if (readers == null) {
+            return Assumptions.abort(CONFIG_FILE + " declares no readers");
+        }
+        ConfigLoader.validateReaderConfigurations(readers);
+        return readers.stream().filter(ReaderConfig::isNotificationMode).findFirst()
+            .orElseGet(() -> Assumptions.abort(CONFIG_FILE + " declares no notification-mode reader"));
+    }
+
     /**
      * The address readers should send notifications to, or null when the file does not
      * set one. Null leaves each reader's own target untouched.

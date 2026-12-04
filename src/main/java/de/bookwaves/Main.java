@@ -378,22 +378,11 @@ public class Main {
                         return;
                     }
 
-                    if (!managedReader.isNotificationModeActive()) {
-                        ctx.status(404).json(Map.of(
-                            "success", false,
-                            "error", "No active notification session for reader: " + readerName
-                        ));
-                        return;
-                    }
-
                     try {
-                        boolean stopped = managedReader.stopNotificationMode();
-                        
-                        if (!stopped) {
-                            log.warn("Failed to stop notification mode for {}", readerName);
-                            ctx.status(500).json(Map.of(
+                        if (!managedReader.stopNotificationMode()) {
+                            ctx.status(404).json(Map.of(
                                 "success", false,
-                                "error", "Failed to stop notification mode"
+                                "error", "No active notification session for reader: " + readerName
                             ));
                             return;
                         }
@@ -432,7 +421,8 @@ public class Main {
                         return;
                     }
 
-                    if (!managedReader.isNotificationModeActive()) {
+                    NotificationListener listener = managedReader.getNotificationListener();
+                    if (listener == null) {
                         ctx.status(404).json(Map.of(
                             "success", false,
                             "error", "No active notification session for reader: " + readerName
@@ -440,7 +430,6 @@ public class Main {
                         return;
                     }
 
-                    NotificationListener listener = managedReader.getNotificationListener();
                     List<NotificationListener.NotificationEvent> events = listener.pollEvents();
 
                     log.debug("Notification poll for {} returned {} events (listener connected={})", 
@@ -525,11 +514,18 @@ public class Main {
                         client.sendEvent(toSseEventName(event), toJsonString(toSsePayload(readerName, event)));
                     };
 
-                    listener.addEventSubscriber(subscriber);
                     client.onClose(() -> {
                         listener.removeEventSubscriber(subscriber);
                         log.info("SSE subscription closed for {}", readerName);
                     });
+                    if (!listener.addEventSubscriber(subscriber, client::close)) {
+                        client.close();
+                        return;
+                    }
+                    if (client.terminated()) {
+                        listener.removeEventSubscriber(subscriber);
+                        return;
+                    }
 
                     client.sendEvent("connected", toJsonString(Map.of(
                         "success", true,
@@ -552,12 +548,12 @@ public class Main {
                     List<Map<String, Object>> sessions = new ArrayList<>();
                     
                     for (Map.Entry<String, ReaderManager.ManagedReader> entry : readerManager.getAllReaders().entrySet()) {
-                        ReaderManager.ManagedReader reader = entry.getValue();
-                        if (reader.isNotificationModeActive()) {
-                            NotificationListener listener = reader.getNotificationListener();
+                        ReaderManager.NotificationSession session = entry.getValue().getNotificationSession();
+                        if (session != null) {
+                            NotificationListener listener = session.listener();
                             sessions.add(Map.of(
                                 "readerName", entry.getKey(),
-                                "port", reader.getListenerPort(),
+                                "port", session.port(),
                                 "isConnected", listener.isConnected(),
                                 "queuedEvents", listener.getEventCount()
                             ));
@@ -600,9 +596,10 @@ public class Main {
                         if (!isConnected && managedReader.getLastConnectionError() != null) {
                             readerInfo.put("lastConnectionError", managedReader.getLastConnectionError());
                         }
-                        readerInfo.put("notificationActive", managedReader.isNotificationModeActive());
-                        if (managedReader.isNotificationModeActive()) {
-                            readerInfo.put("notificationPort", managedReader.getListenerPort());
+                        ReaderManager.NotificationSession session = managedReader.getNotificationSession();
+                        readerInfo.put("notificationActive", session != null);
+                        if (session != null) {
+                            readerInfo.put("notificationPort", session.port());
                         }
                         readerInfo.put("type", readerConfig.getType());
                         readerInfo.put("syncState", managedReader.getSyncState().name());

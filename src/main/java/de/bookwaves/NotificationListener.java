@@ -54,7 +54,10 @@ public class NotificationListener implements IReaderListener, IConnectListener {
 
     private final ConcurrentHashMap<String, WriteTarget> writeTargetsByEpc = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PresenceState> presenceByEpc = new ConcurrentHashMap<>();
-    private final CopyOnWriteArrayList<Consumer<NotificationEvent>> eventSubscribers = new CopyOnWriteArrayList<>();
+    private record Subscription(Consumer<NotificationEvent> onEvent, Runnable onClose) {}
+
+    private final CopyOnWriteArrayList<Subscription> eventSubscribers = new CopyOnWriteArrayList<>();
+    private boolean closed;
     private final Set<Integer> allowedAntennas;
     private final RssiFilter rssiFilter;
     private final ScheduledExecutorService presenceSweepExecutor;
@@ -691,9 +694,26 @@ public class NotificationListener implements IReaderListener, IConnectListener {
     }
 
     public void close() {
+        List<Subscription> subscriptions;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            subscriptions = List.copyOf(eventSubscribers);
+            eventSubscribers.clear();
+        }
+
         presenceSweepExecutor.shutdownNow();
         presenceByEpc.clear();
         writeTargetsByEpc.clear();
+        for (Subscription subscription : subscriptions) {
+            try {
+                subscription.onClose().run();
+            } catch (RuntimeException e) {
+                log.debug("Notification subscriber close failed", e);
+            }
+        }
     }
 
     private void addEvent(NotificationEvent event) {
@@ -711,25 +731,26 @@ public class NotificationListener implements IReaderListener, IConnectListener {
             }
         }
 
-        for (Consumer<NotificationEvent> subscriber : eventSubscribers) {
+        for (Subscription subscription : eventSubscribers) {
             try {
-                subscriber.accept(event);
+                subscription.onEvent().accept(event);
             } catch (Exception e) {
                 log.debug("Notification event subscriber failed: {}", e.getMessage());
             }
         }
     }
 
-    public void addEventSubscriber(Consumer<NotificationEvent> subscriber) {
-        if (subscriber != null) {
-            eventSubscribers.add(subscriber);
+    /** Returns false if the listener was retired before the subscription could attach. */
+    public synchronized boolean addEventSubscriber(Consumer<NotificationEvent> subscriber, Runnable onClose) {
+        if (closed) {
+            return false;
         }
+        eventSubscribers.add(new Subscription(subscriber, onClose));
+        return true;
     }
 
     public void removeEventSubscriber(Consumer<NotificationEvent> subscriber) {
-        if (subscriber != null) {
-            eventSubscribers.remove(subscriber);
-        }
+        eventSubscribers.removeIf(subscription -> subscription.onEvent() == subscriber);
     }
 
     public List<NotificationEvent> getEvents() {

@@ -83,11 +83,12 @@ public class ReaderManager {
         DRIFTED
     }
 
+    public record NotificationSession(int port, NotificationListener listener) {}
+
     public static class ManagedReader {
         private final ReaderConfig config;
         private ReaderModule readerModule;
-        private NotificationListener notificationListener;
-        private int listenerPort = -1;
+        private volatile NotificationSession notificationSession;
         private final Lock lock = new ReentrantLock(true);
         private volatile String lastConnectionStatus = "not_initialized";
         private volatile String lastConnectionError = null;
@@ -188,18 +189,22 @@ public class ReaderManager {
          */
         public synchronized void forceReconnect() throws Exception {
             configurationSyncedForConnection = false;
-            // Close existing module completely
+            // The listener belongs to the old module. A fresh subscription can start it again.
+            stopNotificationMode();
             if (readerModule != null) {
                 try {
-                    if (readerModule.isConnected()) {
-                        log.info("Forcing disconnect from {}", config.getName());
-                        readerModule.disconnect();
+                    try {
+                        if (readerModule.isConnected()) {
+                            log.info("Forcing disconnect from {}", config.getName());
+                            readerModule.disconnect();
+                        }
+                    } finally {
+                        readerModule.close();
                     }
-                    readerModule.close();
                 } catch (Exception e) {
                     log.warn("Error during forced disconnect: {}", e.getMessage());
                 }
-                readerModule = null; // Important: clear the reference
+                readerModule = null;
             }
             
             // Create fresh ReaderModule instance
@@ -375,86 +380,77 @@ public class ReaderManager {
         }
 
         public synchronized boolean startNotificationMode(int port) throws Exception {
-            if (notificationListener != null) {
-                log.debug("Notification already active for {} on port {}", config.getName(), listenerPort);
-                return false; // Already running
+            if (notificationSession != null) {
+                log.debug("Notification already active for {} on port {}", config.getName(), notificationSession.port());
+                return false;
             }
 
+            lock.lock();
             try {
-                lock.lock();
-
                 // Connect and synchronise before starting notifications.
-                getModule();
-
-                notificationListener = new NotificationListener(
-                    readerModule,
-                    1000,
-                    lock,
-                    config.getAntennas(),
-                    config.isHfProtocol(),
-                    config.rssiFilter()
+                ReaderModule module = getModule();
+                NotificationListener listener = new NotificationListener(
+                    module, 1000, lock, config.getAntennas(), config.isHfProtocol(), config.rssiFilter()
                 );
-                
-                int state = readerModule.async().startNotification(notificationListener);
-                if (state != ErrorCode.Ok) {
-                    log.error("Failed to start notification: {}", readerModule.lastErrorStatusText());
-                    notificationListener.close();
-                    notificationListener = null;
-                    return false;
-                }
+                boolean asyncStarted = false;
+                try {
+                    int state = module.async().startNotification(listener);
+                    if (state != ErrorCode.Ok) {
+                        log.error("Failed to start notification: {}", module.lastErrorStatusText());
+                        return false;
+                    }
+                    asyncStarted = true;
 
-                boolean keepAlive = true;
-                state = readerModule.startListenerThread(
-                    ListenerParam.createTcpListenerParam(port, "0.0.0.0", keepAlive),
-                    notificationListener
-                );
-                
-                if (state != ErrorCode.Ok) {
-                    // A failure here means something else holds the port, or this process
-                    // may not bind it.
-                    log.error("Reader {}: could not bind notification listener port {} - {}. "
-                        + "Free the port, or check that another instance of this service is "
-                        + "not already running.",
-                        config.getName(), port, readerModule.lastErrorStatusText());
-                    readerModule.async().stopNotification();
-                    notificationListener.close();
-                    notificationListener = null;
-                    return false;
-                }
+                    state = module.startListenerThread(
+                        ListenerParam.createTcpListenerParam(port, "0.0.0.0", true), listener
+                    );
+                    if (state != ErrorCode.Ok) {
+                        log.error("Reader {}: could not bind notification listener port {} - {}. "
+                            + "Free the port, or check that another instance of this service is "
+                            + "not already running.", config.getName(), port, module.lastErrorStatusText());
+                        return false;
+                    }
 
-                listenerPort = port;
-                log.info("Notification mode started for {} on port {}", config.getName(), port);
-                return true;
+                    notificationSession = new NotificationSession(port, listener);
+                    log.info("Notification mode started for {} on port {}", config.getName(), port);
+                    return true;
+                } finally {
+                    if (notificationSession == null) {
+                        if (asyncStarted) {
+                            stopAsyncNotification(module);
+                        }
+                        listener.close();
+                    }
+                }
             } finally {
                 lock.unlock();
             }
         }
 
         public synchronized boolean stopNotificationMode() {
-            if (notificationListener == null) {
-                log.debug("Notification stop requested but none active for {}", config.getName());
-                return false; // Not running
+            NotificationSession session = notificationSession;
+            if (session == null) {
+                return false;
             }
 
+            lock.lock();
             try {
-                lock.lock();
-                
-                if (readerModule != null) {
-                    int state = readerModule.stopListenerThread();
-                    if (state != ErrorCode.Ok) {
-                        log.warn("Failed to stop listener thread: {}", readerModule.lastErrorStatusText());
+                notificationSession = null;
+                try {
+                    if (readerModule != null) {
+                        try {
+                            int state = readerModule.stopListenerThread();
+                            if (state != ErrorCode.Ok) {
+                                log.warn("Failed to stop listener thread: {}", readerModule.lastErrorStatusText());
+                            }
+                        } catch (RuntimeException e) {
+                            log.warn("Failed to stop listener thread for {}", config.getName(), e);
+                        }
+                        stopAsyncNotification(readerModule);
                     }
-
-                    state = readerModule.async().stopNotification();
-                    if (state != ErrorCode.Ok) {
-                        log.warn("Failed to stop notification: {}", readerModule.lastErrorStatusText());
-                    }
+                } finally {
+                    session.listener().close();
                 }
-
-                notificationListener.close();
-
-                notificationListener = null;
-                listenerPort = -1;
                 log.info("Notification mode stopped for {}", config.getName());
                 return true;
             } finally {
@@ -462,16 +458,28 @@ public class ReaderManager {
             }
         }
 
-        public NotificationListener getNotificationListener() {
-            return notificationListener;
+        private void stopAsyncNotification(ReaderModule module) {
+            try {
+                int state = module.async().stopNotification();
+                if (state != ErrorCode.Ok) {
+                    log.warn("Failed to stop notification: {}", module.lastErrorStatusText());
+                }
+            } catch (RuntimeException e) {
+                log.warn("Failed to stop notification for {}", config.getName(), e);
+            }
         }
 
-        public int getListenerPort() {
-            return listenerPort;
+        public NotificationSession getNotificationSession() {
+            return notificationSession;
+        }
+
+        public NotificationListener getNotificationListener() {
+            NotificationSession session = notificationSession;
+            return session == null ? null : session.listener();
         }
 
         public boolean isNotificationModeActive() {
-            return notificationListener != null;
+            return notificationSession != null;
         }
 
         public synchronized void disconnect() {
