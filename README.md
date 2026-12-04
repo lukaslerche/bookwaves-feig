@@ -294,7 +294,7 @@ docker buildx build --platform linux/amd64 --tag ghcr.io/lukaslerche/bookwaves-f
    ```bash
    docker buildx build --platform linux/amd64 \
      --tag ghcr.io/lukaslerche/bookwaves-feig:latest \
-     --tag ghcr.io/lukaslerche/bookwaves-feig:2.1.0 \
+     --tag ghcr.io/lukaslerche/bookwaves-feig:2.1.1 \
      --push .
    ```
 
